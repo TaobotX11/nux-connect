@@ -56,15 +56,32 @@ export const MAX_FEE_RATE = 546;
 export const RBF_SEQUENCE = 0xfffffffd;
 
 /**
- * Estimated virtual size of a P2WPKH transaction: ~10 vbytes of
- * overhead, ~68 per input (witness included), ~31 per output.
+ * Estimated virtual size of a P2WPKH transaction, as a safe upper
+ * bound: 11 vbytes of overhead (the 10 fixed bytes plus the segwit
+ * marker/flag rounding up), ~68 per input (witness included, assuming
+ * worst-case 72-byte signatures), and the real serialized size of each
+ * output (8 value + 1 script length + script). A shorter signature
+ * can only shrink the real transaction, never grow it, so this
+ * estimate never underestimates: a fee computed from it always meets
+ * the node's minimum relay fee. The old flat `10 + 68n + 31m` was 1-2
+ * vbytes short (it missed the marker/flag rounding and sized every
+ * output as P2WPKH), which rejected a mainnet send at rate 1 with
+ * `min relay fee not met, 140 < 141`.
+ *
+ * @param outputSizes serialized size of each output in bytes
+ *   (9 + script length): P2WPKH 31, P2SH 32, P2PKH 34.
  */
-export function estimateVsize(inputCount: number, outputCount: number): number {
-  return 10 + inputCount * 68 + outputCount * 31;
+export function estimateVsize(
+  inputCount: number,
+  outputSizes: number[],
+): number {
+  return (
+    11 + inputCount * 68 + outputSizes.reduce((sum, size) => sum + size, 0)
+  );
 }
 
-function feeFor(rate: number, inputCount: number, outputCount: number): number {
-  return Math.ceil(rate * estimateVsize(inputCount, outputCount));
+function feeFor(rate: number, inputCount: number, outputSizes: number[]): number {
+  return Math.ceil(rate * estimateVsize(inputCount, outputSizes));
 }
 
 /**
@@ -86,7 +103,10 @@ export function maxSendable(args: {
   for (const utxo of sorted) {
     sum += utxo.value;
     count += 1;
-    const fee = feeFor(args.feeRate, count, 1);
+    // No recipient is known here, so price the single output at the
+    // worst case: a legacy P2PKH output (34 bytes). A P2WPKH or P2SH
+    // recipient can only make the real transaction smaller.
+    const fee = feeFor(args.feeRate, count, [34]);
     const amount = sum - fee;
     if (best === null || amount > best.amount) best = { amount, fee };
   }
@@ -149,9 +169,16 @@ export function buildSendTransaction(args: {
       "invalid",
     );
   }
+  // The fee sizes the outputs from their real scripts, so the
+  // estimate never underestimates: P2WPKH 31, P2SH 32, P2PKH 34 bytes.
+  let toOutputSize: number;
+  let changeOutputSize: number;
   try {
-    bitcoin.address.toOutputScript(args.to, btcNetwork);
-    bitcoin.address.toOutputScript(args.changeAddress, btcNetwork);
+    toOutputSize =
+      9 + bitcoin.address.toOutputScript(args.to, btcNetwork).length;
+    changeOutputSize =
+      9 +
+      bitcoin.address.toOutputScript(args.changeAddress, btcNetwork).length;
   } catch {
     throw new TxError("An address is not valid for this network.", "invalid");
   }
@@ -168,8 +195,12 @@ export function buildSendTransaction(args: {
     sum += utxo.value;
     // Affordable at all once the sum covers the amount plus the fee of
     // the smallest (no-change) form of this transaction.
-    if (sum < amount + feeFor(feeRate, selected.length, 1)) continue;
-    const feeWithChange = feeFor(feeRate, selected.length, 2);
+    if (sum < amount + feeFor(feeRate, selected.length, [toOutputSize]))
+      continue;
+    const feeWithChange = feeFor(feeRate, selected.length, [
+      toOutputSize,
+      changeOutputSize,
+    ]);
     const change = sum - amount - feeWithChange;
     if (change >= network.dustLimit) {
       fee = feeWithChange;
