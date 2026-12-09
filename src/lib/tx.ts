@@ -295,12 +295,93 @@ function scriptAddress(script: Uint8Array, network: bitcoin.Network): string | n
   }
 }
 
+function isP2wpkhScript(script: Uint8Array): boolean {
+  return script.length === 22 && script[0] === 0x00 && script[1] === 0x14;
+}
+
+function isP2shScript(script: Uint8Array): boolean {
+  return (
+    script.length === 23 &&
+    script[0] === 0xa9 &&
+    script[1] === 0x14 &&
+    script[22] === 0x87
+  );
+}
+
+function isP2pkhScript(script: Uint8Array): boolean {
+  return (
+    script.length === 25 &&
+    script[0] === 0x76 &&
+    script[1] === 0xa9 &&
+    script[2] === 0x14 &&
+    script[23] === 0x88 &&
+    script[24] === 0xac
+  );
+}
+
+/**
+ * Lower-bound final vsize of a PSBT's transaction, for the fee-rate
+ * ceiling check in summarizePsbt.
+ *
+ * DIRECTION (fail-closed, opposite of the send path): the ceiling
+ * compares the PSBT's implied fee rate against the maximum, so the
+ * size estimate must be a LOWER bound on the true final vsize — a
+ * smaller estimate reads the rate HIGH, so nothing over the ceiling
+ * can slip under it. The send path (estimateVsize) is the opposite:
+ * an UPPER bound, so the fee paid is sufficient. The two estimates
+ * must never be confused.
+ *
+ * The unsigned transaction already carries every input at its
+ * unsigned size (empty scriptSig, no witness) and every output at
+ * its real size, so only the per-input finalization growth is added,
+ * at the SMALLEST plausible signature size (70-byte DER):
+ * - P2WPKH prevout: witness 1 + 1 + 70 + 1 + 33 = 106 bytes.
+ * - P2SH prevout with a P2WPKH redeem script: witness
+ *   1 + (1 + 70) + (1 + 33) + (1 + 22) = 129 bytes.
+ * - P2PKH prevout: the final scriptSig (1 + 70 + 1 + 33 = 105 bytes)
+ *   lands in the base, so it adds 105 * 4 = 420 weight.
+ * - Anything else (P2WSH, P2TR, P2SH with an unknown redeem script,
+ *   ...): +0. That is the fail-closed treatment — an unclassifiable
+ *   input is sized at its unsigned size, which maximizes the implied
+ *   rate. A PSBT the wallet actually signs only ever spends its own
+ *   P2WPKH inputs (ownership is enforced before signing), so this
+ *   branch is a guard, not a common path.
+ * The 2-byte segwit marker/flag is added once when any input carries
+ * a witness.
+ */
+function psbtVsizeLowerBound(
+  unsignedVsize: number,
+  inputs: { script: Uint8Array | null; redeemScript: Uint8Array | null }[],
+): number {
+  let extraWeight = 0;
+  let hasWitness = false;
+  for (const input of inputs) {
+    const script = input.script;
+    if (script && isP2wpkhScript(script)) {
+      extraWeight += 106;
+      hasWitness = true;
+    } else if (script && isP2shScript(script)) {
+      const redeem = input.redeemScript;
+      if (redeem && isP2wpkhScript(redeem)) {
+        extraWeight += 129;
+        hasWitness = true;
+      }
+      // Unknown redeem script: +0 (fail-closed, see above).
+    } else if (script && isP2pkhScript(script)) {
+      extraWeight += 105 * 4;
+    }
+    // Any other prevout script: +0 (fail-closed, see above).
+  }
+  if (hasWitness) extraWeight += 2;
+  return Math.ceil((unsignedVsize * 4 + extraWeight) / 4);
+}
+
 /**
  * Parse a base64 PSBT and summarize what it does: where its inputs come
  * from, where its outputs go, and the fee it implies. The fee rate is
- * recalculated here from the transaction's estimated final size (the
- * unsigned size plus a P2WPKH witness estimate per input); it is never
- * taken from whoever supplied the PSBT.
+ * recalculated here from a LOWER bound on the transaction's final size
+ * (see psbtVsizeLowerBound); it is never taken from whoever supplied
+ * the PSBT.
  */
 export function summarizePsbt(
   psbtBase64: string,
@@ -323,6 +404,10 @@ export function summarizePsbt(
   );
 
   const inputs: PsbtInputInfo[] = [];
+  const inputScripts: {
+    script: Uint8Array | null;
+    redeemScript: Uint8Array | null;
+  }[] = [];
   for (let i = 0; i < psbt.inputCount; i++) {
     const data = psbt.data.inputs[i];
     if (!data) {
@@ -330,9 +415,11 @@ export function summarizePsbt(
     }
     let value: number | null = null;
     let address: string | null = null;
+    let script: Uint8Array | null = null;
     if (data.witnessUtxo) {
       value = Number(data.witnessUtxo.value);
       address = scriptAddress(data.witnessUtxo.script, btcNetwork);
+      script = data.witnessUtxo.script;
     } else if (data.nonWitnessUtxo) {
       const prevTx = bitcoin.Transaction.fromBuffer(
         Buffer.from(data.nonWitnessUtxo),
@@ -341,6 +428,7 @@ export function summarizePsbt(
       if (prevOut) {
         value = Number(prevOut.value);
         address = scriptAddress(prevOut.script, btcNetwork);
+        script = prevOut.script;
       }
     }
     if (value === null) {
@@ -350,6 +438,7 @@ export function summarizePsbt(
       );
     }
     inputs.push({ address, value });
+    inputScripts.push({ script, redeemScript: data.redeemScript ?? null });
   }
 
   const outputs: PsbtOutputInfo[] = psbt.txOutputs.map((output) => ({
@@ -363,7 +452,10 @@ export function summarizePsbt(
   if (fee < 0) {
     throw new TxError("The PSBT spends more than its inputs provide.", "invalid");
   }
-  const estimatedVsize = unsignedTx.virtualSize() + psbt.inputCount * 68;
+  const estimatedVsize = psbtVsizeLowerBound(
+    unsignedTx.virtualSize(),
+    inputScripts,
+  );
   return {
     psbt,
     summary: {
