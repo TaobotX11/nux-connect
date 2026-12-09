@@ -318,7 +318,16 @@ export class ElectrsClient {
       false,
     );
     if (!response.ok) {
-      throw new Error(`electrs broadcast failed with HTTP ${response.status}`);
+      // The node names the rejection in the body (e.g. a
+      // sendrawtransaction RPC error); surface it so a failed send
+      // can be diagnosed instead of only reporting the status.
+      const reason = (await response.text()).trim().slice(0, 300);
+      if (reason === "") {
+        throw new Error(`electrs broadcast failed with HTTP ${response.status}`);
+      }
+      throw new Error(
+        `electrs broadcast failed with HTTP ${response.status}: ${reason}`,
+      );
     }
     return (await response.text()).trim();
   }
